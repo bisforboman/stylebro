@@ -9,7 +9,10 @@
 # .Method) must then fail. A mutation that survives is a guard no test covers. Add one for every new guard. An optional
 # comment above the entry says what the guard is for. Entries are independent: their order doesn't matter.
 #
-#   ./scripts/mutation/Invoke-Mutations.ps1 [-Root <checkout>] [-Shard <i> -Shards <n>] [-OnlyFiles <paths>]
+#   ./scripts/mutation/Invoke-Mutations.ps1 [-Root <checkout>] [-Shard <i> -Shards <n>] [-OnlyFiles <paths>] [-TimeoutMinutes <n>]
+# Each entry prints a line with its result and time as it finishes, and the slowest are listed at the end. One that takes longer
+# than -TimeoutMinutes is stopped and fails the run as TIMED OUT, with the processes it had running: a stalled 'dotnet test'
+# otherwise used up the whole job without a word (docs/decisions/2026-12-26-a-time-limit-per-mutation.md).
 # -OnlyFiles (pull requests: the changed files; an array or a comma-separated list) runs only the entries whose File is
 # listed or whose test class is a listed tests/ file; an empty list runs none. Guards can also break through other files (shared helpers): the full run on main
 # catches those.
@@ -18,7 +21,7 @@
 # The checkout must have no uncommitted changes to the mutated files: each mutation is undone with 'git checkout'.
 # Locally, run it in a separate worktree (git worktree add ../stylebro-mut HEAD) so builds don't touch your working copy.
 param([string]$Root = (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent), [int]$Shard = 0, [int]$Shards = 1,
-    [AllowEmptyCollection()][string[]]$OnlyFiles)
+    [AllowEmptyCollection()][string[]]$OnlyFiles, [ValidateRange(1, 600)][int]$TimeoutMinutes = 15)
 $ErrorActionPreference = 'Stop'
 $env:StyleBroSelf = 'none'
 . (Join-Path $PSScriptRoot 'Mutations.Common.ps1')
@@ -68,30 +71,66 @@ if ($mine.Count) {
     if ($LASTEXITCODE -ne 0) { throw 'The unmutated build fails.' }
 }
 
+# Runs 'dotnet test' with a time limit: its exit code and output, or the processes running when the limit passed. The limit
+# covers the output too: a process that outlives 'dotnet test' and holds its output open would stall the read.
+function Invoke-Test([string]$filter) {
+    # The full path: Process.Start looks beside pwsh's own executable before PATH.
+    $start = [Diagnostics.ProcessStartInfo]::new((Get-Command dotnet -CommandType Application -TotalCount 1).Source)
+    $start.RedirectStandardOutput = $start.RedirectStandardError = $true
+    foreach ($a in 'test', $tests, '-nologo', '-v', 'q', '--filter', $filter) { $start.ArgumentList.Add($a) }
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $read = [Threading.Tasks.Task[]]@($process.StandardOutput.ReadToEndAsync(), $process.StandardError.ReadToEndAsync())
+        $limit = [TimeSpan]::FromMinutes($TimeoutMinutes)
+        if ([Threading.Tasks.Task]::WaitAll($read, $limit) -and $process.WaitForExit(60000)) {
+            return [pscustomobject]@{ TimedOut = $false; ExitCode = $process.ExitCode; Output = $read[0].Result + $read[1].Result }
+        }
+
+        $running = if ($IsWindows) { Get-Process dotnet, testhost -ErrorAction Ignore | Format-Table Id, CPU, StartTime, Path | Out-String }
+            else { (ps -eo pid,ppid,etime,time,stat,comm,args | Select-String '^(\s*\S+){5}\s+(dotnet|testhost|VBCSCompiler|git)' | ForEach-Object { $_.Line }) -join "`n" }
+        [pscustomobject]@{ TimedOut = $true; ExitCode = -1; Output = $running }
+    }
+    finally {
+        if (-not $process.HasExited) { $process.Kill($true) }
+        $process.Dispose()
+    }
+}
+
+$number = 0
 $results = $stale + @(foreach ($m in $mine) {
     $file = Join-Path $Root $m.File
     $text = [IO.File]::ReadAllText($file)
     [IO.File]::WriteAllText($file, $text.Replace($m.Find, $m.Replace))
+    $watch = [Diagnostics.Stopwatch]::StartNew()
     try {
-        $out = dotnet test $tests -nologo -v q --filter "FullyQualifiedName~$($m.Tests)" 2>&1
+        $test = Invoke-Test "FullyQualifiedName~$($m.Tests)"
+        $out = $test.Output
         # A filter that matches no test passes too: report it instead of calling it SURVIVED.
-        $result = if ($LASTEXITCODE -ne 0) { if ($out -match ' error CS') { 'KILLED (build)' } else { 'KILLED' } }
+        $result = if ($test.TimedOut) { 'TIMED OUT' }
+            elseif ($test.ExitCode -ne 0) { if ($out -match ' error CS') { 'KILLED (build)' } else { 'KILLED' } }
             elseif ($out -match 'No test matches the given testcase filter') { 'NO TESTS' } else { 'SURVIVED' }
     }
     finally {
         git -C $Root checkout -q -- $m.File
     }
 
-    [pscustomobject]@{ Result = $result; File = $m.File; Find = $m.Find; Note = $m.Tests }
+    $seconds = [int]$watch.Elapsed.TotalSeconds
+    $number++
+    Write-Host "[$number/$($mine.Count)] $result in $seconds s: $($m.Source) ($($m.Tests))"
+    if ($test.TimedOut) { Write-Host "Stopped after $TimeoutMinutes minutes. Running then (pid, parent, elapsed, CPU time, state, command):`n$out" }
+    [pscustomobject]@{ Result = $result; File = $m.File; Find = $m.Find; Note = $m.Tests; Seconds = $seconds; Source = $m.Source }
 })
 
-$results | Format-Table -AutoSize -Wrap | Out-Host
+$results | Format-Table Result, File, Find, Note -AutoSize -Wrap | Out-Host
+Write-Host 'The slowest:'
+$results | Where-Object { $_.Seconds -gt 0 } | Sort-Object Seconds -Descending | Select-Object -First 10 |
+    ForEach-Object { Write-Host ('{0,5} s  {1} ({2})' -f $_.Seconds, $_.Source, $_.Note) }
 if ($env:GITHUB_STEP_SUMMARY) {
     $title = if ($Shards -gt 1) { "### Mutation testing (shard $Shard of $Shards)" } else { '### Mutation testing' }
     $title, '', '| Result | File | Guard |', '|---|---|---|' | Add-Content $env:GITHUB_STEP_SUMMARY
     $results | ForEach-Object { "| $($_.Result) | $($_.File) | ``$($_.Find)`` |" } | Add-Content $env:GITHUB_STEP_SUMMARY
 }
 
-$bad = @($results | Where-Object { $_.Result -in 'SURVIVED', 'STALE', 'NO TESTS' })
-if ($bad.Count) { throw "$($bad.Count) mutation(s) survived, no longer apply or ran no tests (Tests is a filter after 'FullyQualifiedName~')." }
+$bad = @($results | Where-Object { $_.Result -in 'SURVIVED', 'STALE', 'NO TESTS', 'TIMED OUT' })
+if ($bad.Count) { throw "$($bad.Count) mutation(s) survived, no longer apply, ran no tests or timed out (Tests is a filter after 'FullyQualifiedName~')." }
 Write-Host "All $($results.Count) mutations were caught." -ForegroundColor Green

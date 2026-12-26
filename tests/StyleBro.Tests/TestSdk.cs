@@ -11,6 +11,18 @@ namespace StyleBro.Tests;
 /// </summary>
 internal static class TestSdk
 {
+    /// <summary>The variable <see cref="LetMSBuildNodesHaveTheirOwnOutput"/> clears.</summary>
+    internal const string InheritedOutputVariable = "MSBUILDENSURESTDOUTFORTASKPROCESSES";
+
+    /// <summary>
+    /// <c>dotnet test</c> sets the variable for its own MSBuild, and every <c>dotnet</c> a test starts inherited it. MSBuild's
+    /// worker nodes then write to that command's output instead of a pipe of their own, and a node kept for reuse holds it
+    /// open after the command has ended: a test reading the output to its end waited until the node gave up (15 minutes
+    /// idle), so nightly mutation shards ran into their time limit (#360).
+    /// </summary>
+    [ModuleInitializer]
+    internal static void LetMSBuildNodesHaveTheirOwnOutput() => Environment.SetEnvironmentVariable(InheritedOutputVariable, null);
+
     /// <summary>Points the process's temporary folder at one that holds a copy of the repository's global.json.</summary>
     [ModuleInitializer]
     internal static void UseTheRepositorysSdk()
